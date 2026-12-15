@@ -217,8 +217,8 @@ unchanged from v0.0.8 so services without a spool see identical timing.
 
 Write-through, not overflow-only: every batch lands on disk; one drain ships oldest-first
 and deletes a segment only once all of it is delivered or quarantined. Layout of
-`<SpoolDir>/<Service>/`: `LOCK` (flock — a second process on the directory falls back to
-memory), `seg-<20-digit seq>.ndjson` segments (sealed at 4 MiB or when the drain asks;
+`<SpoolDir>/<Service>/`: `LOCK` (flock — a second process on the directory buffers in
+memory and retries the lock in the background; see *Running with a spool*), `seg-<20-digit seq>.ndjson` segments (sealed at 4 MiB or when the drain asks;
 capped at a quarter of `SpoolMaxBytes` so an evictable segment always exists), `cursor`
 (`<seq> <offset>`, write-then-rename), `poison.ndjson` (+`.1`, ≤4 MiB each).
 
@@ -395,9 +395,16 @@ event. Placement:
 
 - A **host path or a named volume**, never a container's writable layer: an image-update
   redeploy is a `docker rm`, which is exactly when the backlog would be destroyed.
-- **One process per directory.** The lock refuses a second one, which falls back to
-  memory with a warning; two replicas need two paths (`Service` is already a
-  subdirectory, so distinct service names suffice).
+- **One process per directory.** The lock refuses a second one, which logs
+  `monitor: spool busy`, buffers in memory, and retries the lock in the background (1s
+  doubling to 30s, until `Shutdown`). When the holder exits it logs `monitor: spool
+  acquired`, delivers whatever the holder left on disk, and spools from then on. This is
+  the **rolling redeploy** case: Lattice starts the new container while the old one still
+  holds a shared named volume, so before APL-658 every redeploy left the service with no
+  spool for the rest of its life. Any other open failure (unwritable directory) is still
+  permanent (`spool disabled`). Two *replicas* that both live need two paths (`Service`
+  is already a subdirectory, so distinct service names suffice) — the second would wait
+  forever.
 - **Mind the host's disk.** The spool refuses to write below `SpoolMinFreeBytes`, but its
   neighbour matters too: with `DisableStdout` false every event is also printed, and on
   a host with unrotated Docker `json-file` logs that output grows without bound. The
@@ -496,6 +503,12 @@ reports to) changed the delivery model:
 | `shipper.go` `run()` | `Flush()` could return before shipping an event emitted just before it (select ordering) — `Fatal`'s emit-then-flush was unreliable. The buffer is drained before a flush marker. |
 | `errors.go`, `safego.go`, `slog.go`, `recorder.go`, `ids.go` (new API) | `CaptureErrorAs`; `Go`/`RecoverAndReport`/`ReportPanic`; `NewSlogHandler`; `StartRecording`; `NewRequestID`/`NewJobID`/`NewTraceID`/`ValidCorrelationID`. |
 | docs | `google/uuid` dependency, non-existent files, "Middleware auto-emits", and an 8-char short id were all claimed and all false; corrected. |
+
+**Unreleased (next tag after v0.0.9; tagging is the user's call)**
+
+| Where | Resolution |
+|---|---|
+| `shipper.go` `acquireSpool`, `spool.go` `errSpoolBusy`, `platform_unix.go` | A spool directory held by another process disabled the spool for the process's whole life. Lattice's rolling strategy starts the new container while the old one holds the shared volume, so after every redeploy sns-api (and every other rolling stack with a spool: homeview-renderer, Hillview Tech, sites, proxy-api, DBDiagram, the five Hillview API services) ran memory-only (APL-658). A busy lock (`EWOULDBLOCK`) is now retried with backoff; on success `shipLoop` hands `batchCh` to `writeLoop` and the retry goroutine becomes the drain. `s.spool` became `spoolp atomic.Pointer[spool]` (read via `sp()`), since the spool can now appear after start. Tests: `TestSpoolIsTakenOverWhenTheHolderExits`, `TestShutdownWhileWaitingForABusySpool`. |
 
 **Open gaps**
 

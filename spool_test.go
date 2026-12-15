@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -238,11 +239,141 @@ func TestSpoolAllowsOneProcessPerDirectory(t *testing.T) {
 	defer first.close()
 
 	second := newShipper(cfg)
-	if second.spool != nil {
+	if second.sp() != nil {
 		t.Fatal("a second process on the same spool directory must fall back to memory")
 	}
-	if !strings.Contains(buf.String(), "spool disabled") {
-		t.Errorf("stderr %q should say the spool was disabled", buf.String())
+	if second.spoolReady == nil {
+		t.Fatal("a busy spool directory must be retried, not given up on")
+	}
+	if !strings.Contains(buf.String(), "spool busy") {
+		t.Errorf("stderr %q should say the spool was busy", buf.String())
+	}
+}
+
+// lockedBuffer is a stderr sink a test can poll while the shipper's goroutines
+// write to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func withLockedStderr(t *testing.T) *lockedBuffer {
+	t.Helper()
+	orig := stderrWriter
+	b := &lockedBuffer{}
+	stderrWriter = b
+	t.Cleanup(func() { stderrWriter = orig })
+	return b
+}
+
+// fastSpoolRetry makes acquireSpool retry every few milliseconds for one test.
+func fastSpoolRetry(t *testing.T) {
+	t.Helper()
+	lo, hi := spoolRetryMin, spoolRetryMax
+	spoolRetryMin, spoolRetryMax = 10*time.Millisecond, 40*time.Millisecond
+	t.Cleanup(func() { spoolRetryMin, spoolRetryMax = lo, hi })
+}
+
+// APL-658: during a rolling redeploy the new container starts while the old
+// one still holds the spool. The new process must buffer in memory, take the
+// spool over once the old one exits, deliver the backlog the old one left, and
+// spool from then on.
+func TestSpoolIsTakenOverWhenTheHolderExits(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("advisory locking is not available on this platform")
+	}
+	spoolTest(t)
+	fastSpoolRetry(t)
+	buf := withLockedStderr(t)
+	dir := t.TempDir()
+	f := newFakeIngest(t, "")
+	cfg := spoolConfig(dir, f.URL(), "rolling")
+
+	// The old container: holds the lock and has 5 undelivered events on disk.
+	old, err := openSpool(&cfg, func(int64) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backlog := make([][]byte, 5)
+	for i := range backlog {
+		backlog[i] = []byte(fmt.Sprintf(`{"name":"old.%d","service":"rolling","level":"info"}`, i))
+	}
+	old.append(backlog)
+
+	// The new container starts while the old one is still running.
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "spool busy") {
+		t.Fatalf("stderr %q should say the spool was busy", buf.String())
+	}
+	emitN("before", 10)
+	waitFor(t, 3*time.Second, "events shipped from memory", func() bool { return len(f.received()) == 10 })
+	if st := Stats(); st.Spooled != 0 {
+		t.Fatalf("%+v: nothing can be spooled while the old process holds the directory", st)
+	}
+
+	// The old container exits; its lock goes with it.
+	old.close()
+	waitFor(t, 3*time.Second, "spool taken over", func() bool { return strings.Contains(buf.String(), "spool acquired") })
+	waitFor(t, 5*time.Second, "the old process's backlog delivered", func() bool { return len(f.received()) == 15 })
+
+	emitN("after", 10)
+	waitFor(t, 3*time.Second, "new events spooled", func() bool { return Stats().Spooled == 10 })
+	waitFor(t, 5*time.Second, "new events delivered", func() bool { return len(f.received()) == 25 })
+	waitFor(t, 2*time.Second, "spool emptied", func() bool { return Stats().Pending == 0 })
+	if st := Stats(); st.Dropped != 0 {
+		t.Errorf("%+v, want nothing dropped across the takeover", st)
+	}
+
+	got := map[string]int{}
+	for _, name := range f.received() {
+		got[strings.SplitN(name, ".", 2)[0]]++
+	}
+	if got["old"] != 5 || got["before"] != 10 || got["after"] != 10 {
+		t.Errorf("received %v, want old 5, before 10, after 10", got)
+	}
+}
+
+// Shutdown must not hang on a spool that is still held by someone else.
+func TestShutdownWhileWaitingForABusySpool(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("advisory locking is not available on this platform")
+	}
+	spoolTest(t)
+	f := newFakeIngest(t, "")
+	cfg := spoolConfig(t.TempDir(), f.URL(), "held")
+	holder, err := openSpool(&cfg, func(int64) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.close()
+
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+	emitN("mem", 3)
+	done := make(chan struct{})
+	go func() { Shutdown(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Shutdown hung while the spool was still held by another process")
+	}
+	if got := len(f.received()); got != 3 {
+		t.Errorf("ingest received %d events, want the 3 buffered in memory", got)
 	}
 }
 

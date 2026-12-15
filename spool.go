@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,7 +45,17 @@ var (
 	// spoolStartupJitter is the upper bound of the random delay before a
 	// restarted process starts draining its backlog.
 	spoolStartupJitter = 3 * time.Second
+	// spoolRetryMin and spoolRetryMax bound the backoff between attempts to
+	// take a spool directory that another process holds. During a rolling
+	// redeploy that process is the old container, which lets go within
+	// seconds of the new one becoming healthy (APL-658).
+	spoolRetryMin = 1 * time.Second
+	spoolRetryMax = 30 * time.Second
 )
+
+// errSpoolBusy means another live process holds the spool directory's lock.
+// Unlike every other open failure it is temporary, so the shipper keeps trying.
+var errSpoolBusy = errors.New("in use by another process (one process per spool directory)")
 
 func spoolMaxBytes(cfg *Config) int64 {
 	if cfg.SpoolMaxBytes > 0 {
@@ -154,7 +165,10 @@ func openSpool(cfg *Config, onDrop func(int64)) (*spool, error) {
 	}
 	lock, err := lockDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("%s is in use by another process (one process per spool directory): %w", dir, err)
+		if errors.Is(err, errSpoolBusy) {
+			return nil, fmt.Errorf("%s is %w", dir, errSpoolBusy)
+		}
+		return nil, fmt.Errorf("locking %s: %w", dir, err)
 	}
 	sp := &spool{
 		dir:          dir,

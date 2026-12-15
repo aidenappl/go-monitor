@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -78,8 +79,13 @@ type shipper struct {
 	ctx    context.Context // cancelled on stop to abort in-flight HTTP (B4)
 	cancel context.CancelFunc
 
-	spool   *spool       // nil when events are buffered in memory only
-	limiter *rateLimiter // paces the spool drain
+	// spoolp is nil while events are buffered in memory only. It is set once:
+	// in newShipper, or later by acquireSpool when the directory was busy at
+	// start (a rolling redeploy's old container still held it). Read it with
+	// sp(); flushLoop, the drain and Stats run on different goroutines.
+	spoolp     atomic.Pointer[spool]
+	spoolReady chan struct{} // closed by acquireSpool once spoolp is set; nil if not waiting
+	limiter    *rateLimiter  // paces the spool drain
 
 	// Lifetime counters, read by Stats(). Atomic because send() runs on every
 	// caller's goroutine while the delivery goroutines run on their own.
@@ -91,9 +97,12 @@ type shipper struct {
 
 // newShipper creates a new shipper with the given config.
 //
-// A spool that cannot be opened — an unwritable directory, or one already held
-// by another process — degrades to the in-memory shipper with a loud warning.
-// It never fails: telemetry must not be able to stop a service from starting.
+// A spool that cannot be opened degrades to the in-memory shipper with a loud
+// warning. It never fails: telemetry must not be able to stop a service from
+// starting. A directory held by another live process is the one temporary
+// case: during a rolling redeploy the old container holds it until it exits,
+// so the shipper starts in memory and acquireSpool takes the spool over as soon
+// as it is released, backlog included (APL-658).
 func newShipper(cfg *Config) *shipper {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &shipper{
@@ -110,15 +119,19 @@ func newShipper(cfg *Config) *shipper {
 		cancel:     cancel,
 	}
 	if cfg.SpoolDir != "" {
+		s.limiter = newRateLimiter(drainRate(cfg))
 		sp, err := openSpool(cfg, s.recordDrop)
-		if err != nil {
+		switch {
+		case err == nil:
+			s.spoolp.Store(sp)
+		case errors.Is(err, errSpoolBusy):
+			s.spoolReady = make(chan struct{})
+			fmt.Fprintf(stderrWriter, "monitor: spool busy — buffering events in memory and retrying until the other process releases it (expected for a few seconds during a rolling redeploy): %v\n", err)
+		default:
 			fmt.Fprintf(stderrWriter, "monitor: spool disabled — events are buffered in memory only and will be lost if Monitor is unreachable: %v\n", err)
-		} else {
-			s.spool = sp
-			s.limiter = newRateLimiter(drainRate(cfg))
 		}
 	}
-	if s.spool == nil {
+	if s.sp() == nil && s.spoolReady == nil {
 		close(s.drainDone)
 	}
 	return s
@@ -131,13 +144,19 @@ func batchSize(cfg *Config) int {
 	return 200
 }
 
+// sp returns the spool, or nil while events are buffered in memory only.
+func (s *shipper) sp() *spool { return s.spoolp.Load() }
+
 // start begins the shipper's background goroutines.
 func (s *shipper) start() {
-	if s.spool != nil {
+	if s.sp() != nil {
 		go s.writeLoop()
 		go s.drainLoop()
 	} else {
 		go s.shipLoop()
+		if s.spoolReady != nil {
+			go s.acquireSpool()
+		}
 	}
 	go s.run()
 }
@@ -159,8 +178,8 @@ func (s *shipper) stop() {
 
 		timer.Stop()
 		s.cancel()
-		if s.spool != nil {
-			s.spool.close()
+		if sp := s.sp(); sp != nil {
+			sp.close()
 		}
 	})
 }
@@ -217,12 +236,13 @@ func (s *shipper) flush() {
 	case <-s.stopCh:
 		return
 	}
-	if s.spool == nil {
+	sp := s.sp()
+	if sp == nil {
 		return
 	}
-	s.spool.wake()
+	sp.wake()
 	deadline := time.Now().Add(flushDeliverTimeout)
-	for s.spool.pendingLines.Load() > 0 && time.Now().Before(deadline) {
+	for sp.pendingLines.Load() > 0 && time.Now().Before(deadline) {
 		select {
 		case <-s.stopCh:
 			return
@@ -318,16 +338,67 @@ func (s *shipper) drainAndStop(events []Event) {
 }
 
 // shipLoop is the in-memory flush worker. It consumes batchCh in order,
-// preserving batch ordering, and ships each batch.
+// preserving batch ordering, and ships each batch. If acquireSpool takes the
+// spool over, shipLoop hands batchCh to writeLoop: batches before the switch
+// were shipped from memory, every batch after it is spooled.
 func (s *shipper) shipLoop() {
-	defer close(s.flushDone)
-	for work := range s.batchCh {
-		if len(work.batch) > 0 {
-			s.shipBatch(work.batch)
+	for {
+		select {
+		case work, ok := <-s.batchCh:
+			if !ok {
+				close(s.flushDone)
+				return
+			}
+			if len(work.batch) > 0 {
+				s.shipBatch(work.batch)
+			}
+			if work.done != nil {
+				close(work.done)
+			}
+		case <-s.spoolReady: // nil, so never ready, unless acquireSpool runs
+			s.writeLoop() // closes flushDone
+			return
 		}
-		if work.done != nil {
-			close(work.done)
+	}
+}
+
+// acquireSpool retries a busy spool directory with backoff until it is
+// released, then switches the shipper to it: shipLoop hands over to writeLoop
+// and this goroutine becomes the drain, so whatever the previous holder left
+// on disk is delivered too. It owns drainDone until the drain starts, and
+// closes it itself if the shipper stops first or the directory turns out to
+// be unusable for any other reason.
+func (s *shipper) acquireSpool() {
+	delay := spoolRetryMin
+	for attempt := 1; ; attempt++ {
+		select {
+		case <-s.stopCh:
+			close(s.drainDone)
+			return
+		case <-time.After(delay):
 		}
+		sp, err := openSpool(s.cfg, s.recordDrop)
+		if err != nil {
+			if !errors.Is(err, errSpoolBusy) {
+				fmt.Fprintf(stderrWriter, "monitor: spool disabled — events are buffered in memory only and will be lost if Monitor is unreachable: %v\n", err)
+				close(s.drainDone)
+				return
+			}
+			delay = min(delay*2, spoolRetryMax)
+			continue
+		}
+		select {
+		case <-s.stopCh:
+			sp.close()
+			close(s.drainDone)
+			return
+		default:
+		}
+		s.spoolp.Store(sp)
+		fmt.Fprintf(stderrWriter, "monitor: spool acquired after %d retries — events are spooled to %s again\n", attempt, sp.dir)
+		close(s.spoolReady)
+		s.drainLoop() // closes drainDone
+		return
 	}
 }
 
@@ -557,7 +628,7 @@ func (s *shipper) post(lines [][]byte) (shipResult, time.Duration, int) {
 		if s.ctx.Err() != nil {
 			return resultCancelled, 0, 0
 		}
-		if s.spool == nil {
+		if s.sp() == nil {
 			fmt.Fprintf(stderrWriter, "monitor: failed to ship events: %v\n", err)
 		}
 		return resultRetryable, 0, 0
@@ -567,7 +638,7 @@ func (s *shipper) post(lines [][]byte) (shipResult, time.Duration, int) {
 	resp.Body.Close()
 
 	res := classifyStatus(resp.StatusCode)
-	if res == resultRetryable && s.spool == nil {
+	if res == resultRetryable && s.sp() == nil {
 		fmt.Fprintf(stderrWriter, "monitor: ingest returned status %d\n", resp.StatusCode)
 	}
 	return res, parseRetryAfter(resp.Header.Get("Retry-After")), resp.StatusCode
@@ -653,8 +724,8 @@ func (s *shipper) quarantine(lines [][]byte, status int) {
 	warnThrottled("quarantine",
 		"monitor: ingest rejected %d event(s) as malformed (status %d) and they were quarantined: %s\n",
 		n, status, eventNames(lines, 3))
-	if s.spool != nil {
-		s.spool.writePoison(lines)
+	if sp := s.sp(); sp != nil {
+		sp.writePoison(lines)
 	}
 }
 
@@ -683,7 +754,7 @@ func eventNames(lines [][]byte, limit int) string {
 // batch to disk. It owns the active segment file.
 func (s *shipper) writeLoop() {
 	defer close(s.flushDone)
-	sp := s.spool
+	sp := s.sp()
 
 	ticker := time.NewTicker(sp.syncEvery)
 	defer ticker.Stop()
@@ -716,7 +787,7 @@ func (s *shipper) writeLoop() {
 // drainLoop ships spooled events oldest-first until the shipper stops.
 func (s *shipper) drainLoop() {
 	defer close(s.drainDone)
-	sp := s.spool
+	sp := s.sp()
 
 	// Desynchronize a fleet that restarts together so the backlog of every
 	// service does not reach Monitor in the same instant.
@@ -765,7 +836,7 @@ func (s *shipper) drainLoop() {
 func (s *shipper) requestSeal() {
 	reply := make(chan struct{})
 	select {
-	case s.spool.sealReq <- reply:
+	case s.sp().sealReq <- reply:
 		select {
 		case <-reply:
 		case <-s.flushDone:
@@ -780,7 +851,7 @@ func (s *shipper) requestSeal() {
 // when the shipper is stopping; whatever was not delivered stays on disk behind
 // the persisted cursor and is resumed on the next start.
 func (s *shipper) drainSegment(seg *segment) bool {
-	sp := s.spool
+	sp := s.sp()
 	data, err := readSegment(seg)
 	if err != nil {
 		// A segment that cannot be read would wedge the drain forever. Count
