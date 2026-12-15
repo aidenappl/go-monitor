@@ -56,7 +56,7 @@ func Stats() ShipperStats {
 		Flushed:     s.flushed.Load(),
 		Quarantined: s.quarantined.Load(),
 	}
-	if sp := s.spool; sp != nil {
+	if sp := s.sp(); sp != nil {
 		st.Spooled = sp.spooled.Load()
 		st.Pending = sp.pendingLines.Load()
 		st.PendingBytes = sp.pendingBytes.Load()

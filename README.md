@@ -289,7 +289,11 @@ restart in the meantime; the backlog ships when it answers.
 
 - Put it on a **host path or named volume**. A container's writable layer is destroyed by
   the redeploy it would need to survive.
-- **One process per directory** — a second one falls back to memory with a warning.
+- **One process per directory.** A second process buffers in memory
+  (`monitor: spool busy`) and keeps retrying the lock; when the first exits it takes the
+  spool over, backlog included (`monitor: spool acquired`). That is what happens on a
+  rolling redeploy, where old and new containers briefly share the volume. Two replicas
+  that both stay up still need two directories.
 - It is **bounded**: `SpoolMaxBytes` (oldest evicted first), 256 files, and a free-disk
   floor (`SpoolMinFreeBytes`) below which it stops writing. Everything discarded is
   counted.

@@ -3,6 +3,7 @@
 package monitor
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -21,6 +22,9 @@ func lockDir(dir string) (*os.File, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errSpoolBusy
+		}
 		return nil, err
 	}
 	return f, nil
