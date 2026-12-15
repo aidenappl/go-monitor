@@ -295,7 +295,8 @@ func attachSourceLocation(event *Event, callerDepth int) {
 		funcName = funcName[idx+1:]
 	}
 
-	// Merge source fields into data
+	// Merge source fields into data. event.Data is the event's own copy
+	// (newEvent's ownData), never the caller's map, so writing here is safe.
 	dataMap, ok := event.Data.(map[string]any)
 	if !ok || dataMap == nil {
 		dataMap = make(map[string]any)

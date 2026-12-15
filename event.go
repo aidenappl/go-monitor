@@ -57,8 +57,28 @@ func newEvent(ctx context.Context, name string, data any, level string) Event {
 		UserID:    userID,
 		Name:      name,
 		Level:     level,
-		Data:      data,
+		Data:      ownData(data),
 	}
+}
+
+// ownData returns data with a map[string]any replaced by a shallow copy, so
+// nothing downstream writes to, or keeps, the caller's map. Without it the
+// source location was written into the caller's map and the map was read again
+// on the shipper goroutine: emitting one map twice, or changing it after Info
+// returned, was a data race (APL-681). Nested maps and slices are not copied;
+// nothing writes to them (redaction copies on write), but they are read after
+// the call returns, so callers must not mutate them afterwards. Any other data
+// type is passed through untouched.
+func ownData(data any) any {
+	m, ok := data.(map[string]any)
+	if !ok || m == nil {
+		return data
+	}
+	out := make(map[string]any, len(m)+3) // + source_file/line/func
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // MarshalJSON implements json.Marshaler for Event.
