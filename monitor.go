@@ -95,7 +95,7 @@ type Config struct {
 
 	// SpoolDir enables the durable on-disk spool. Empty (the default) keeps
 	// events in memory only, where a Monitor outage longer than the retry
-	// window (~7s) loses them.
+	// window (~15s) loses them.
 	//
 	// With a spool every batch is written to <SpoolDir>/<Service>/ before it is
 	// shipped, and deleted only once ingest accepts it. Monitor can be down for

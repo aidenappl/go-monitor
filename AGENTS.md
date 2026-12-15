@@ -213,7 +213,7 @@ message; `encoding/json` would otherwise render them `{}`.
 | `<400` | delivered | counted `Flushed` | cursor advances |
 | `400`/`413`/`422`/other `4xx` | **rejected** (content) | bisect → quarantine the bad line(s) | same, plus `poison.ndjson` |
 | `401`/`403`/`404`/`405` | misconfigured | drop (counted) | **held**, retried with backoff |
-| `408`/`429`/`5xx`/network | retryable | 3 retries, 1s/2s/4s, then drop | forever, full jitter, ≤`MaxBackoff` |
+| `408`/`429`/`5xx`/network | retryable | 4 retries, 1s/2s/4s/8s, then drop | forever, full jitter, ≤`MaxBackoff` |
 
 `Retry-After` is honoured (≤10s in memory, ≤`MaxBackoff` spooled). Bisection spends at
 most `4·⌈log₂ n⌉+4` extra requests; a request ingest rejects wholesale is quarantined

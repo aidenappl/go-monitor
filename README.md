@@ -275,7 +275,7 @@ happens to a failed request depends on why it failed:
 | --- | --- | --- |
 | `400`/`413`/`422` — malformed content | Bisected; only the bad event is dropped (`Quarantined`) | Same; the bad event is kept in `poison.ndjson` |
 | `401`/`403`/`404` — wrong key or URL | Dropped and counted | **Held** and retried until the config is fixed |
-| `408`/`429`/`5xx`/network | 3 retries (1s, 2s, 4s), then dropped | Retried until delivered, backing off up to `MaxBackoff` |
+| `408`/`429`/`5xx`/network | 4 retries (1s, 2s, 4s, 8s), then dropped | Retried until delivered, backing off up to `MaxBackoff` |
 
 **One process ships to one destination.** `Init` replaces the shipper; calling it again
 retargets the process rather than adding a second destination.

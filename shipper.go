@@ -499,11 +499,13 @@ type retryPolicy struct {
 	backoff func(n int) time.Duration
 }
 
-// memoryPolicy is the in-memory shipper's historical schedule: three retries
-// at 1s, 2s and 4s. It is unchanged so a service that never sets SpoolDir sees
-// exactly the timing it always has.
+// memoryPolicy is the in-memory shipper's schedule: four retries at 1s, 2s,
+// 4s and 8s (~15s). It was three (~7s) until APL-647: recreating
+// monitor-core leaves its port unserved for ~8s (drain + start), so services
+// without a SpoolDir dropped a batch on every Monitor deploy. Shutdown is still
+// bounded by shutdownFlushTimeout, so a longer budget never delays exit.
 var memoryPolicy = retryPolicy{
-	maxRetries:    3,
+	maxRetries:    4,
 	maxRetryAfter: maxRetryAfterInMemory,
 	backoff:       func(n int) time.Duration { return time.Duration(1<<uint(n-1)) * time.Second },
 }
