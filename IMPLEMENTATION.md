@@ -109,7 +109,7 @@ Every id must match monitor-core's `^(UUID|[0-9a-fA-F]{8,64})$` or it is cleared
   misconfigured · `408/429/5xx`/network retryable. `Retry-After` honoured.
 - **Bisection**: a rejected request is split and resent until the bad line stands alone,
   within `4·⌈log₂ n⌉+4` extra requests; the isolated line is quarantined.
-- **Memory policy**: 4 retries (1s/2s/4s/8s; was 3 until APL-647); misconfigured and exhausted batches are dropped.
+- **Memory policy**: retried for `Config.RetryBudget` (default 20s; exponential from 1s, ≤4s apart, equal jitter; APL-639 — was 3 retries, then 4 under APL-647); misconfigured and exhausted batches are dropped.
 - **Spool policy**: retries forever with full-jitter backoff up to `MaxBackoff`;
   misconfigured batches are held.
 - **Loss accounting**: every abandoning path calls `recordDrop` → counter + `OnDrop`.

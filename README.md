@@ -275,15 +275,15 @@ happens to a failed request depends on why it failed:
 | --- | --- | --- |
 | `400`/`413`/`422` — malformed content | Bisected; only the bad event is dropped (`Quarantined`) | Same; the bad event is kept in `poison.ndjson` |
 | `401`/`403`/`404` — wrong key or URL | Dropped and counted | **Held** and retried until the config is fixed |
-| `408`/`429`/`5xx`/network | 4 retries (1s, 2s, 4s, 8s), then dropped | Retried until delivered, backing off up to `MaxBackoff` |
+| `408`/`429`/`5xx`/network | Retried for `RetryBudget` (default 20s, backoff ≤4s with jitter), then dropped | Retried until delivered, backing off up to `MaxBackoff` |
 
 **One process ships to one destination.** `Init` replaces the shipper; calling it again
 retargets the process rather than adding a second destination.
 
 ## Surviving Monitor outages
 
-Without `SpoolDir`, events live in memory and a Monitor outage longer than the retry
-window loses them. With it, every batch is written to `<SpoolDir>/<Service>/` first and
+Without `SpoolDir`, events live in memory and a Monitor outage longer than
+`RetryBudget` (default 20s: a Monitor redeploy fits in it) loses them. With it, every batch is written to `<SpoolDir>/<Service>/` first and
 deleted only once ingest accepts it — Monitor can be down for hours, and the process can
 restart in the meantime; the backlog ships when it answers.
 
