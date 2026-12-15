@@ -85,7 +85,7 @@ GOOS=linux go vet ./... && GOOS=windows go vet ./...   # both sides of the build
 ```
 
 What the suite pins, by file: the stdout branch (`dispatch_test.go`); stop-idempotency and
-retry schedule (`shipper_test.go`); bisection, its request budget and status
+retry schedule (`shipper_test.go`); the retry budget riding out a refused-then-503 ingest restart with nothing lost, budget exhaustion, backoff bounds and the bounded buffer (`retry_budget_test.go`); bisection, its request budget and status
 classification (`bisect_test.go`); the spool end to end — outage hold, restart recovery,
 401 hold, quarantine, eviction, free-disk floor, one-process lock, torn-write trim,
 cursor resume, spool-mode `Flush` (`spool_test.go`); `Flush` ordering (`flush_test.go`);
@@ -161,6 +161,7 @@ Public API: `Init(Config)`, `Emit`, `WithLevel`, `ResolveEmitOptions`, level hel
 | `SpoolMinFreeBytes` | 512 MiB | Below this free disk, nothing more is spooled (new events counted as dropped). Negative disables. |
 | `SpoolSyncEvery` | 500ms | fsync cadence. Never per event. |
 | `MaxBackoff` | 5m | Spool-mode retry ceiling. |
+| `RetryBudget` | 20s | Memory-mode: how long one batch is retried through network errors/`408`/`429`/`5xx` before it is dropped. Spool mode ignores it. |
 | `DrainRate` | 5/s | Spool-mode requests per second. |
 | `RedactKeys` | nil | Extra keys always redacted (e.g. `email` on an IdP). |
 | `RedactAllowKeys` | nil | Keys exempt from key-based redaction (e.g. Keyring's `secret_key`, a secret's NAME). |
@@ -213,12 +214,17 @@ message; `encoding/json` would otherwise render them `{}`.
 | `<400` | delivered | counted `Flushed` | cursor advances |
 | `400`/`413`/`422`/other `4xx` | **rejected** (content) | bisect → quarantine the bad line(s) | same, plus `poison.ndjson` |
 | `401`/`403`/`404`/`405` | misconfigured | drop (counted) | **held**, retried with backoff |
-| `408`/`429`/`5xx`/network | retryable | 4 retries, 1s/2s/4s/8s, then drop | forever, full jitter, ≤`MaxBackoff` |
+| `408`/`429`/`5xx`/network | retryable | retried for `RetryBudget` (20s): backoff from 1s, ×2, ≤4s apart, equal jitter, last attempt at the deadline; then drop | forever, full jitter, ≤`MaxBackoff` |
 
 `Retry-After` is honoured (≤10s in memory, ≤`MaxBackoff` spooled). Bisection spends at
 most `4·⌈log₂ n⌉+4` extra requests; a request ingest rejects wholesale is quarantined
-rather than split into single-event requests. The memory schedule is deliberately
-unchanged from v0.0.8 so services without a spool see identical timing.
+rather than split into single-event requests. The memory schedule is a **time budget**
+(`RetryBudget`, APL-639), not a retry count: 1+2+4s (v0.0.8) and then 1+2+4+8s (APL-647)
+both sat at or under monitor-core's ~4-8s redeploy gap, so a batch dropped on most Monitor
+deploys. While the flush worker retries, `run()` keeps accumulating up to
+`maxPendingBatches` (50) batches; past that it stops reading `eventsCh`, which fills, and
+`send()` drops and counts — the existing full-buffer path. Memory stays bounded however
+long the outage.
 
 ### Spool (spool.go)
 

@@ -38,6 +38,29 @@ const maxBodyBytes = 8 << 20
 // for as long as it waits.
 const maxRetryAfterInMemory = 10 * time.Second
 
+// defaultRetryBudget is Config.RetryBudget's default: how long the in-memory
+// shipper retries one batch before dropping it (APL-639).
+const defaultRetryBudget = 20 * time.Second
+
+// memoryBackoffCap is the longest gap between two in-memory retries. A short
+// cap keeps the shipper probing often, so a batch ships within a few seconds of
+// ingest coming back instead of sleeping through most of the budget.
+const memoryBackoffCap = 4 * time.Second
+
+// maxPendingBatches bounds the events run() accumulates while the flush worker
+// is busy retrying: at most this many batches' worth. Past it, run() stops
+// reading eventsCh, eventsCh fills, and send() drops and counts new events —
+// the existing overflow path — rather than letting a long outage grow memory
+// without bound.
+const maxPendingBatches = 50
+
+func retryBudget(cfg *Config) time.Duration {
+	if cfg.RetryBudget > 0 {
+		return cfg.RetryBudget
+	}
+	return defaultRetryBudget
+}
+
 // flushWork is a unit of work handed from the accumulator goroutine (run) to
 // the goroutine that consumes batchCh, over an ordered channel. A non-nil batch
 // is shipped (or spooled); a non-nil done channel is closed once all work
@@ -261,6 +284,7 @@ func (s *shipper) run() {
 	defer ticker.Stop()
 
 	var events []Event
+	maxPending := batchSize(s.cfg) * maxPendingBatches
 
 	// tryHandoff hands the accumulated batch to the flush worker without
 	// blocking. If the flush worker is busy and batchCh is full, the events are
@@ -278,8 +302,14 @@ func (s *shipper) run() {
 	}
 
 	for {
+		// While the flush worker is retrying, stop reading eventsCh once the
+		// accumulator is full; send() then drops and counts (maxPendingBatches).
+		in := s.eventsCh
+		if len(events) >= maxPending {
+			in = nil
+		}
 		select {
-		case event := <-s.eventsCh:
+		case event := <-in:
 			events = append(events, event)
 			if len(events) >= batchSize(s.cfg) {
 				tryHandoff()
@@ -408,7 +438,7 @@ func (s *shipper) shipBatch(batch []Event) {
 	lines := s.marshalBatch(batch)
 	for len(lines) > 0 {
 		n := takeChunk(lines, len(lines), maxBodyBytes)
-		resolved, _ := s.deliver(lines[:n], memoryPolicy)
+		resolved, _ := s.deliver(lines[:n], s.memoryPolicy())
 		if resolved < n {
 			// Retries exhausted, credentials refused, or shutting down. The
 			// rest of this batch would meet the same fate after the same wait.
@@ -497,17 +527,44 @@ type retryPolicy struct {
 	maxRetryAfter time.Duration
 	// backoff returns the delay before retry n (n starts at 1).
 	backoff func(n int) time.Duration
+	// budget, when positive, bounds retrying by time instead of by count:
+	// transient failures are retried until budget has passed since the first
+	// attempt, and the last delay is shortened so one attempt lands at the
+	// deadline.
+	budget time.Duration
 }
 
-// memoryPolicy is the in-memory shipper's schedule: four retries at 1s, 2s,
-// 4s and 8s (~15s). It was three (~7s) until APL-647: recreating
-// monitor-core leaves its port unserved for ~8s (drain + start), so services
-// without a SpoolDir dropped a batch on every Monitor deploy. Shutdown is still
-// bounded by shutdownFlushTimeout, so a longer budget never delays exit.
-var memoryPolicy = retryPolicy{
-	maxRetries:    4,
-	maxRetryAfter: maxRetryAfterInMemory,
-	backoff:       func(n int) time.Duration { return time.Duration(1<<uint(n-1)) * time.Second },
+// memoryPolicy is the in-memory shipper's schedule: retries for
+// Config.RetryBudget (default 20s), backing off exponentially from 1s with
+// jitter, at most memoryBackoffCap apart (APL-639).
+//
+// History: three retries (1+2+4s, ~7s) dropped a batch on every monitor-core
+// deploy, whose port is unserved for ~4-8s; APL-647 made it four (~15s);
+// APL-639 made it a time budget so it can be tuned and holds with margin.
+//
+// Equal jitter (half fixed, half random) rather than spoolPolicy's full jitter:
+// this policy has a deadline, so each wait must make real progress toward it,
+// but services that lost Monitor at the same moment still spread out.
+func (s *shipper) memoryPolicy() retryPolicy {
+	return retryPolicy{
+		maxRetries:    -1,
+		budget:        retryBudget(s.cfg),
+		maxRetryAfter: maxRetryAfterInMemory,
+		backoff:       memoryBackoff,
+	}
+}
+
+// memoryBackoff is the delay before in-memory retry n (n starts at 1):
+// min(1s·2^(n-1), memoryBackoffCap), half of it fixed and half random.
+func memoryBackoff(n int) time.Duration {
+	d := memoryBackoffCap
+	if n < 30 {
+		if exp := time.Second << uint(n-1); exp < d {
+			d = exp
+		}
+	}
+	half := d / 2
+	return half + time.Duration(rand.Int64N(int64(half)+1))
 }
 
 // spoolPolicy retries forever with full-jitter exponential backoff capped at
@@ -541,13 +598,22 @@ func (s *shipper) spoolPolicy() retryPolicy {
 func (s *shipper) sendWithRetry(lines [][]byte, pol retryPolicy) (shipResult, int) {
 	var retryAfter time.Duration
 	var status int
+	var deadline time.Time
+	if pol.budget > 0 {
+		deadline = time.Now().Add(pol.budget)
+	}
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			delay := pol.backoff(attempt)
 			if retryAfter > delay {
 				delay = min(retryAfter, pol.maxRetryAfter)
 			}
-			if pol.maxRetries >= 0 {
+			if pol.budget > 0 {
+				delay = max(0, min(delay, time.Until(deadline)))
+				warnThrottled("ingest-retrying",
+					"monitor: ingest unavailable; retrying for up to %v before dropping the batch\n",
+					pol.budget)
+			} else if pol.maxRetries >= 0 {
 				fmt.Fprintf(stderrWriter, "monitor: retrying flush (attempt %d/%d) after %v\n", attempt, pol.maxRetries, delay)
 			}
 			select {
@@ -573,11 +639,15 @@ func (s *shipper) sendWithRetry(lines [][]byte, pol retryPolicy) (shipResult, in
 				status)
 
 		case resultRetryable:
+			if pol.budget > 0 && !time.Now().Before(deadline) {
+				fmt.Fprintf(stderrWriter, "monitor: dropping batch: ingest still unavailable after %v (status %d)\n", pol.budget, status)
+				return res, status
+			}
 			if pol.maxRetries >= 0 && attempt >= pol.maxRetries {
 				fmt.Fprintf(stderrWriter, "monitor: dropping batch after %d retries\n", pol.maxRetries)
 				return res, status
 			}
-			if pol.maxRetries < 0 {
+			if pol.budget == 0 && pol.maxRetries < 0 {
 				warnThrottled("ingest-unreachable",
 					"monitor: ingest unavailable (status %d); spooled events will be retried with backoff up to %v\n",
 					status, maxBackoff(s.cfg))

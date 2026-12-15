@@ -95,7 +95,7 @@ type Config struct {
 
 	// SpoolDir enables the durable on-disk spool. Empty (the default) keeps
 	// events in memory only, where a Monitor outage longer than the retry
-	// window (~15s) loses them.
+	// budget (RetryBudget, default 20s) loses them.
 	//
 	// With a spool every batch is written to <SpoolDir>/<Service>/ before it is
 	// shipped, and deleted only once ingest accepts it. Monitor can be down for
@@ -128,6 +128,18 @@ type Config struct {
 	// MaxBackoff caps the delay between delivery attempts of spooled events.
 	// Default: 5m.
 	MaxBackoff time.Duration
+
+	// RetryBudget is how long the in-memory shipper (no SpoolDir) keeps
+	// retrying one batch through connection errors, 408/429 and 5xx before it
+	// drops the batch. Default: 20s — enough to ride out a monitor-core
+	// redeploy, which leaves ingest refusing connections for ~4-8s (APL-639).
+	// Retries back off exponentially with jitter, at most 4s apart, and the
+	// last attempt lands at the end of the budget. Events emitted meanwhile are
+	// buffered up to a fixed bound (50 batches); past it, Emit drops and counts
+	// them exactly as it does when its own buffer is full. Shutdown is still
+	// bounded by its own 5s timeout. Spool mode ignores this: it retries until
+	// delivered.
+	RetryBudget time.Duration
 
 	// DrainRate is the maximum number of requests per second used to deliver
 	// spooled events. Default: 5 — with the default BatchSize, up to 1,000
