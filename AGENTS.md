@@ -405,13 +405,12 @@ event. Placement:
 - **One process per directory.** The lock refuses a second one, which logs
   `monitor: spool busy`, buffers in memory, and retries the lock in the background (1s
   doubling to 30s, until `Shutdown`). When the holder exits it logs `monitor: spool
-  acquired`, delivers whatever the holder left on disk, and spools from then on. This is
-  the **rolling redeploy** case: Lattice starts the new container while the old one still
-  holds a shared named volume, so before APL-658 every redeploy left the service with no
-  spool for the rest of its life. Any other open failure (unwritable directory) is still
-  permanent (`spool disabled`). Two *replicas* that both live need two paths (`Service`
-  is already a subdirectory, so distinct service names suffice) — the second would wait
-  forever.
+  acquired`, delivers whatever the holder left on disk, and spools from then on. Any
+  other open failure (unwritable directory) is still permanent (`spool disabled`). Two
+  *replicas* that both live need two paths (`Service` is already a subdirectory, so
+  distinct service names suffice); the second would wait forever. On Lattice, the
+  busy lock is usually hit by lattice-runner's short-lived health-probe container,
+  which never becomes the live process (see the APL-658 entry under *Unreleased*).
 - **Mind the host's disk.** The spool refuses to write below `SpoolMinFreeBytes`, but its
   neighbour matters too: with `DisableStdout` false every event is also printed, and on
   a host with unrotated Docker `json-file` logs that output grows without bound. The
@@ -517,7 +516,7 @@ reports to) changed the delivery model:
 |---|---|
 | `event.go` `ownData`, `monitor.go` | `attachSourceLocation` wrote `source_*` into the caller's `map[string]any`, and the event kept that map until the shipper serialized it on another goroutine. Emitting one map twice (or changing it after `Info` returned) was a data race — sns-api had to build a fresh map per event (APL-681). `newEvent` now takes a shallow copy; `owndata_test.go` emits one map from 200 goroutines under `-race`. Backward compatible: events are identical. |
 | README *Redaction* | Listed only "keys like" a few names. Now lists every fragment and exact key and warns that substrings catch identifiers (`credential_id`). |
-| `shipper.go` `acquireSpool`, `spool.go` `errSpoolBusy`, `platform_unix.go` | A spool directory held by another process disabled the spool for the process's whole life. Lattice's rolling strategy starts the new container while the old one holds the shared volume, so after every redeploy sns-api (and every other rolling stack with a spool: homeview-renderer, Hillview Tech, sites, proxy-api, DBDiagram, the five Hillview API services) ran memory-only (APL-658). A busy lock (`EWOULDBLOCK`) is now retried with backoff; on success `shipLoop` hands `batchCh` to `writeLoop` and the retry goroutine becomes the drain. `s.spool` became `spoolp atomic.Pointer[spool]` (read via `sp()`), since the spool can now appear after start. Tests: `TestSpoolIsTakenOverWhenTheHolderExits`, `TestShutdownWhileWaitingForABusySpool`. |
+| `shipper.go` `acquireSpool`, `spool.go` `errSpoolBusy`, `platform_unix.go` | A spool directory held by another process disabled the spool for that process's whole life, with no retry (APL-658). A busy lock (`EWOULDBLOCK`) is now retried with backoff; on success `shipLoop` hands `batchCh` to `writeLoop` and the retry goroutine becomes the drain. `s.spool` became `spoolp atomic.Pointer[spool]` (read via `sp()`), since the spool can now appear after start. Tests: `TestSpoolIsTakenOverWhenTheHolderExits`, `TestShutdownWhileWaitingForABusySpool`. **Impact (corrected):** the `spool disabled` lines seen in sns-api and the other Lattice stacks with host ports came from lattice-runner `GracefulRecreate`'s port-less temp container, which starts while the old container holds the lock and is removed before the final container starts. The final container starts after the old one is stopped and opens the spool cleanly, so the live processes always had their spool. The retry matters only when the process that hits the busy lock is the one kept: `GracefulRecreate` for a container *without* host ports (the temp container is renamed and kept), or any strategy that overlaps containers on a shared volume. Elsewhere it only makes the probe's log line accurate (`spool busy … retrying` instead of `spool disabled`). |
 
 **Open gaps**
 

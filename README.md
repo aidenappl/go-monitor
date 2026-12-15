@@ -291,9 +291,10 @@ restart in the meantime; the backlog ships when it answers.
   the redeploy it would need to survive.
 - **One process per directory.** A second process buffers in memory
   (`monitor: spool busy`) and keeps retrying the lock; when the first exits it takes the
-  spool over, backlog included (`monitor: spool acquired`). That is what happens on a
-  rolling redeploy, where old and new containers briefly share the volume. Two replicas
-  that both stay up still need two directories.
+  spool over, backlog included (`monitor: spool acquired`). That matters when a deploy
+  keeps a process that started while the old one still held the volume. A short-lived
+  health-probe container that hits the lock and then exits only logs `spool busy`. Two
+  replicas that both stay up still need two directories.
 - It is **bounded**: `SpoolMaxBytes` (oldest evicted first), 256 files, and a free-disk
   floor (`SpoolMinFreeBytes`) below which it stops writing. Everything discarded is
   counted.
