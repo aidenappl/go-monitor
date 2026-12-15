@@ -112,7 +112,9 @@ Test mechanics worth knowing:
 
 ```
 Emit(ctx, name, data, ...opts)
-  → newEvent            fills timestamp/service/env/ids from ctx + config
+  → newEvent            fills timestamp/service/env/ids from ctx + config; ownData
+                        shallow-copies a map[string]any (the caller's map is never
+                        written to or retained — APL-681)
   → attachSourceLocation (CaptureSource; non-map data is wrapped under _data)
   → dispatchEvent
        → sanitizeEvent  ids monitor-core would reject → cleared (kept in data.invalid_*);
@@ -194,6 +196,11 @@ at which a secret can be kept out of all of them. Two layers:
   Forta `frt_`/`frtr_` tokens, bcrypt hashes, credential `key=value` pairs (query strings:
   `?code=`, `?id_token_hint=`), credential `"key": "value"` pairs in JSON text, URL
   userinfo, and mysql DSN passwords.
+
+Fragments are matched as **substrings** of the normalized key, so identifiers vanish too:
+`credential_id`, `secret_name`, `session_id` are redacted (sns-api's `credential.load_failed`
+shipped `[REDACTED]` ids for months). README's *Redaction* section lists the exact sets for
+callers; keep it in sync with `redactKeyFragments` / `redactExactKeys`.
 
 Maps and slices are copied only along changed paths — the caller's data is never mutated.
 Structs are normalized through JSON first. `error` values become their (scrubbed)
@@ -508,6 +515,8 @@ reports to) changed the delivery model:
 
 | Where | Resolution |
 |---|---|
+| `event.go` `ownData`, `monitor.go` | `attachSourceLocation` wrote `source_*` into the caller's `map[string]any`, and the event kept that map until the shipper serialized it on another goroutine. Emitting one map twice (or changing it after `Info` returned) was a data race — sns-api had to build a fresh map per event (APL-681). `newEvent` now takes a shallow copy; `owndata_test.go` emits one map from 200 goroutines under `-race`. Backward compatible: events are identical. |
+| README *Redaction* | Listed only "keys like" a few names. Now lists every fragment and exact key and warns that substrings catch identifiers (`credential_id`). |
 | `shipper.go` `acquireSpool`, `spool.go` `errSpoolBusy`, `platform_unix.go` | A spool directory held by another process disabled the spool for the process's whole life. Lattice's rolling strategy starts the new container while the old one holds the shared volume, so after every redeploy sns-api (and every other rolling stack with a spool: homeview-renderer, Hillview Tech, sites, proxy-api, DBDiagram, the five Hillview API services) ran memory-only (APL-658). A busy lock (`EWOULDBLOCK`) is now retried with backoff; on success `shipLoop` hands `batchCh` to `writeLoop` and the retry goroutine becomes the drain. `s.spool` became `spoolp atomic.Pointer[spool]` (read via `sp()`), since the spool can now appear after start. Tests: `TestSpoolIsTakenOverWhenTheHolderExits`, `TestShutdownWhileWaitingForABusySpool`. |
 
 **Open gaps**

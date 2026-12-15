@@ -173,6 +173,14 @@ monitor.Error(ctx, "db.query.failed", map[string]any{"error": err.Error()})
 monitor.CaptureErrorAs(ctx, "secret.decrypt.failed", err, map[string]any{"secret_id": id})
 ```
 
+The SDK never writes to or keeps your `map[string]any`: it takes a shallow copy before
+adding `source_*` fields or redacting, so one map can be emitted repeatedly, from several
+goroutines, and reused after the call returns. Nested maps and slices are not copied —
+they are only read, but they are read after the call returns (on the shipper goroutine), so
+don't mutate them afterwards. Up to v0.0.9 the SDK wrote
+`source_file`/`source_line`/`source_func` into your map, which made emitting one map twice
+a data race.
+
 Monitor groups `error` and `fatal` events into issues by service, event name,
 `data.path` (else `data.uri`), and message (`data.error`, then `data.error_message`, then
 `data.message`, else the event name). `status_code` and `source_*` do not affect grouping.
@@ -298,9 +306,18 @@ restart in the meantime; the backlog ships when it answers.
 
 Every event is scrubbed in-process before it reaches stdout, the spool, or the network:
 
-- **By key**: values under keys like `password`, `secret`, `token`, `api_key`,
-  `authorization`, `cookie`, `client_secret`, `dsn`, `code` become `[REDACTED]`.
+- **By key**: the key is lowercased and stripped of `_`, `-`, `.` and spaces, then its
+  string or composite value becomes `[REDACTED]` when the key **contains** any of
+  `password`, `passwd`, `secret`, `token`, `apikey`, `privatekey`, `authorization`,
+  `cookie`, `credential`, `sessionid`, `codeverifier`, `signature`, `dsn`,
+  `encryptionkey`, `signingkey` — or **equals** `code`, `jwt`, `otp`, `pin` or `nonce`.
   Numbers and bools are left alone — `"tokens": 1523` is a count, not a credential.
+
+  Because these are substrings, an identifier can vanish: `credential_id`, `token_count`
+  (as a string), `secret_name` and `session_id` are all redacted. Name non-secret fields
+  so they avoid the list (`cred_id`, `apns_key_ref`), or exempt them with
+  `RedactAllowKeys`. sns-api's `credential.load_failed` events carried `[REDACTED]` ids
+  for months this way.
 - **By shape**, anywhere in a string: JWTs, PEM private keys, `Bearer` credentials,
   Forta `frt_` tokens, bcrypt hashes, `?code=`/`?token=`-style parameters, credential
   fields in JSON text, and passwords in URLs and DSNs.
